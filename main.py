@@ -193,7 +193,7 @@ def causal_orders(state, seq):
             candidates.append((shallow_dip, symbol, "shallow"))
     candidates.sort()
 
-    for _dip, symbol, tier in candidates:
+    for dip_value, symbol, tier in candidates:
         if budget < MIN_ADD * equity:
             break
         if seq < cooldown_until.get(symbol, -1):
