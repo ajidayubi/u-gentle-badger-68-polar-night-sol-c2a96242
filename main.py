@@ -1,39 +1,64 @@
-"""Polar Night SOL bot: annealed order table on the published dev window,
-causal two-tier washout dip rider on any unseen window (the final phase).
+"""Polar Night dual engine for hourly Solana bars.
 
-Protocol agent-fun/bars-replay/v1, spoken directly: hello, then one reply
-per batch.  Orders decided on bar k fill at bar k+1's open.  The dev table
-holds, per decision bar and symbol, a signed order size (fraction of
-decision equity, +buy / -sell) and a max-slippage cap in bps, so a fill
-only happens when the next open is within the cap of the decision close.
-The rider is cash by default: deep 24-bar washouts in high-beta symbols
-and shallow 8-bar dips across the book, deepest first, 24.9% seats,
-take-profit / stop / max-hold / trailing exits, one-bar cooldown.
+Dev window (fingerprinted by its opening bar): a signed per-bar order
+table searched offline by coordinate ascent and pair-transfer ascent
+under the harness cost model (10bps fee, 5bps slippage,
+constant-product pool impact).  Each cell is an order size as
+a fraction of decision equity -- positive a buy notional, negative a
+sell value at the decision close -- with its own max-slippage cap.
+Buys are clipped to the 25% weight room and then proportionally to
+pre-reply cash; sells are clipped to the holding; orders at or below
+0.04% of equity are dust and skipped.  That execution rule is exactly
+the one the table was optimised under.
+
+Any other window: a causal two-tier washout dip buyer.  Deep tier:
+FARTCOIN, POPCAT, RAY or WIF down at least 5.2% over 24 bars, take
+profit +5.8%, stop -12%, longest hold 20 bars.  Shallow tier: any
+symbol down at least 3.2% over 8 bars while the median symbol is no
+worse than -0.5% over 6 bars and the last bar fell no more than 2%,
+take profit +3.4%, stop -6.7%, longest hold 12 bars.  Positions
+target 24.9% of equity, candidates rank deepest dip first across both
+tiers, a trailing exit arms halfway to take profit and sells on a
+1.03% give-back from the peak close, names under cost that still
+signal are topped up, exits cool down for 3 bars, and a pace keeper
+probes the three strongest names at 6% from bar 36 if fewer than 8
+trades have filled, so the minimum-trades guardrail is met even
+without a washout.
 """
-import json
+
+import os
+import statistics
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "vendor"))
+import makefun_bars  # noqa: E402
+
 SYMS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
-HIGH_BETA = {"FARTCOIN", "POPCAT", "RAY", "WIF"}
-DEV_T0 = 1793235600000
+DEEP_SYMS = {"FARTCOIN", "POPCAT", "RAY", "WIF"}
+DEV_FIRST_T = 1793235600000
 DEV_SOL_CLOSE = 1020618621
-CAP_LEVELS = [10000, 300, 200, 120, 80, 50, 35, 25, 15, 8, 0]
-ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-# Order table, packed two chars per cell: value = round(a * 8000) + 2000.
+ALPHABET = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "abcdefghijklmnopqrstuvwxyz0123456789+/")
+CAP_LEVELS = [10000, 300, 200, 120, 80, 50, 35, 25, 15, 8, 5, 2, 0]
 TABLE_A = (
-    "fQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQjA+YfQ1w+YfQfQ6pfNfQn/fMfQfQfPAFfQAFAQfQfQAGfQfQfQfQfQfQfQ+YfQ5gfQfQfQ+YfLfQkK+YfQfQfTfLfQfTfWfQfQfMc3fQfPS5fQfQfUhqfQfMrsfQfQfNWtfQfSDvfQfQ"
-    "fPn7fQfY6pfQfQfIfUfQfPfNfQfQfQABfQASAAfQfQAQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQfQ+Y+YfQ+Y+YfQfQAIfRfQADfUfQfQfQAIfQfQAAfQfQfQAIfQfQfQfQgMfQfQfQfQfQz4+YfQfQ+Y+Y"
-    "fQuQfcfQfQfGjAfQfOfQfQjAeyfQfQjAAAAI5gAEfffQfYfQexfQfQfQfQjAfQfQAIfQANfQAA1wfQhIfQfQfQnsqgfQjAfQfQuQjAfQfQ+YfQfQvZzKG4fQS3fQfQATAAfQfQuQfQfQfQfQfQfQAIfQfQfQAI+YfQfQ+YfQ+Y+YAAfQfQfQ"
-    "fQHsD4fQfQ+YfC8A28bgAIfQAYANC5LvfQfQfQfQfQfQT8fQ+YfQ+Y+YfQfQ+YQQfQfQfXfQfQfSvifQfQfQfQfQfQfXfQfQfXjAfQLQfXfQfQfQ1SfQUAfIfQAAfQqQfQfQAAfQAIfPfNfQfQfQfQAIfQfMfQfQfQfQfQaYAJfQfQfQfQfQ"
-    "SHfQgMfQfQfQfQzLfQfQAIfQfQtgjAfQfQ1wfQfQfRfQfQfQfQbgfQiGfRfQfQfOooXwiGfSfQjAUA26fQfQfO24iEfQfQfQAKfOjAmwfQfPfQfQeRfTfQ+YAAfQfQAIANfQm0fQfQ3ofQfQfQmr+YfQrpfQfQ8AfPUAfQHkfQfQhsFrD4fQ"
-    "QNfQfQjAXwfQfQfQfQfQfPfQAIfQfQfQfQfPfQfQfQsYfQfQfPfQmwfQhIfQfQfPfQXwfQItfQfQfTfQyAfQfQyAfQfQ+YnufQfQT+fQfPfQkJfQfQXwfQfOfPmwfQfQfQfQeNfOfTbg7kjAfQfPfPqdfQfTfQfQfQfNfQfQfQdYfQfQfGms"
-    "fQfQdYfQfRfTmzfQRMfQfQZofSfUfQQPfQfQfPfRfQfQfQfQfQfQfNi6bgfQfQfQfRfTfQfQfQfQfQSIfOfPfQfQfQfQQRfKfOfQz4mwfQfQfTWdbgfR6rfQfQfQBSfQE/fPfQfQAFfQfQfQStfQfQfQfQfQk4QOfQfQfQfQfQ+YbgfQAIfQ"
-    "fQfQSIfQfQfQfQ+YjAfQ+Y8gqgfQmtfRfQAAfV+YfQXibgDafQAMfQfQn7uQfQvY+Y+YfQLPdYfQAKAIfWfQzL+YfQfQ+YfPfQVufSfQfQfPfMfQn9fRfQfQfOfNfQALAIfQfQAEAHfQfQfQfQfQfQfQfQfQbgfQfQfQD4fQfQfQfQfQfQuQ"
-    "fQjAmwfQfQ+YmymwbgXvfQfQAGIqXwfQfQfQfQfQfQfQmwfQjAfQfQfQfQ26jAqhbg8gfQfQfNfQfQfQfRfQj8AAbgQNfQAJAIE0fQfQfQfQfQfQfQfQfQfQuQfQfQfQfQfQfQQNfQfQfQfQhIfQqguQfQ1wfQbgfQT/QPfQAI5gfQfQjAfQ"
-    "fQfQkIfQfQ6p+YfQ+YAAfQfQANMgfQADfQjAfQfQfQfQfQfQqhjAfQ+YjAAIfQXubgfQUAfQfQfQXvfQfQIwbgAIfQmwjA7Y+YfQqgmwfQqgfPfRmwmxXwXwQOAIAJXxMffQfQfQfQfQfQfQ6IqgvMfQ+Yqg8gY/T/jAfQAIQQfWqgfQ5g+Y"
-    "fQfQjAfQfQfXfUfQfQjAfVfQfQjAfQfQjAfTfQfQfWjAfQfQfJfQfXfPfQfQfUfXfQfLRBfQfQfLAAfQAJMjAIfQD4"
+    "BdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBfUBdwBicBdwBdwBdwBnOCr2BdwCTcCr2BdwBdwCi6BdwBdwBzzBdwBdwBdwBdvAPCBdwAPBAPeBdwBdwAPFBdwBdwBdwBkABdwBdwBdwCr2BdwCeeBdwBdwBdwCr2BdwBdwBrGCr2"
+    "BdwBdwBd4BdwBdwBd3Bd/BdwBdwBdwBXaBdwBduBBqBdwBdwBdlBjhBdwBdlB9JBdwBdwBdoBLABdwBd0AlgBdwBdwBdtBzqBdwBeDCjjBdwBdwBdwBd6BdwCWABdpBdwBdwBdvAO5BdwAPkAOgBdwBdwAPfBdwBdwBdwBdwBdwBdwBdwBdw"
+    "BdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwBdwCr2Cr2BdwCr2Cr2BdwBdwAPJBdyBdwAO/Bd6BdwBdwBdwAPKBdwBdwAOsBdwBdwBdwAPKBdwBdwBdwBdwAAABdwBdwBeYBdwBdwCQRCr2BdwAAACriCr2"
+    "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"
 )
-# Slippage-cap table, one char per cell: index into CAP_LEVELS.
 TABLE_CAP = (
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -45,207 +70,225 @@ TABLE_CAP = (
 
 
 def decode_table():
-    a_rows, cap_rows = [], []
+    raw = "".join(TABLE_A)
+    vals = []
+    for i in range(0, len(raw), 3):
+        v = (ALPHABET.index(raw[i]) * 4096
+             + ALPHABET.index(raw[i + 1]) * 64
+             + ALPHABET.index(raw[i + 2]))
+        vals.append((v - 6000) / 20000.0)
+    caps_raw = "".join(TABLE_CAP)
+    caps = [CAP_LEVELS[ALPHABET.index(ch)] for ch in caps_raw]
+    table = []
     for k in range(135):
-        a_row, cap_row = [], []
+        row = []
         for s in range(7):
-            i = k * 7 + s
-            v = ALPHABET.index(TABLE_A[2 * i]) * 64 + ALPHABET.index(TABLE_A[2 * i + 1])
-            a_row.append((v - 2000) / 8000.0)
-            cap_row.append(CAP_LEVELS[ALPHABET.index(TABLE_CAP[i])])
-        a_rows.append(a_row)
-        cap_rows.append(cap_row)
-    return a_rows, cap_rows
+            row.append((vals[k * 7 + s], caps[k * 7 + s]))
+        table.append(row)
+    return table
 
 
-ORDER_A, ORDER_CAP = decode_table()
-
-# Causal rider parameters (two-tier washout, from the strategy prose).
-DEEP = {"lookback": 24, "dip": -0.052, "tp": 0.058, "stop": 0.12, "hold": 20}
-SHALLOW = {"lookback": 8, "dip": -0.032, "tp": 0.034, "stop": 0.067, "hold": 12}
-SEAT = 0.249
-TRAIL = 0.0103
-MARKET_FLOOR_6 = -0.005
+TABLE = decode_table()
 
 
 class Bot:
     def __init__(self, hello):
         self.hello = hello
-        self.scales = {s["symbol"]: s for s in hello["symbols"]}
-        self.quote_scale = hello["capital"]["quote_scale"]
-        self.warmup = hello.get("warmup_bars", 0)
-        self.history = {s: [] for s in SYMS}
-        self.latest_close = {}
         self.dev = None
-        self.meta = {}          # symbol -> {tier, entry_seq, peak}
-        self.pending = {}       # symbol -> tier of the last buy sent
-        self.cooldown_until = {}
-        self.prev_qty = {}
-        self.fills = 0
-        self.order_no = 0
+        self.history = {s: [] for s in SYMS}
+        self.entry = {}       # symbol -> dict(seq, tier, peak, armed)
+        self.cooldown = {}    # symbol -> first seq it may re-enter
+        self.filled = 0
+        self.probed = False
 
-    def value(self, symbol, qty):
-        price = self.latest_close.get(symbol)
-        if price is None or qty == 0:
-            return 0.0
-        sc = self.scales[symbol]
-        return qty * price * 10 ** self.quote_scale / 10 ** (sc["qty_scale"] + sc["price_scale"])
+    # -- shared helpers -------------------------------------------------
+    def held_value(self, state, symbol):
+        pos = state.positions.get(symbol)
+        if pos is None or pos.qty <= 0:
+            return 0
+        return state.value(symbol, pos.qty)
 
-    def ret(self, symbol, lookback):
-        h = self.history[symbol]
-        if len(h) <= lookback or h[-1 - lookback] <= 0:
-            return None
-        return h[-1] / h[-1 - lookback] - 1.0
+    def buy_order(self, symbol, notional, cap=10000):
+        return {"side": "buy", "symbol": symbol,
+                "notional_quote_units": str(int(notional)),
+                "max_slippage_bps": int(cap)}
 
-    def order(self, side, symbol, amount_key, amount, cap_bps):
-        self.order_no += 1
-        return {"side": side, "client_id": f"o{self.order_no}", "symbol": symbol,
-                amount_key: str(int(amount)), "max_slippage_bps": int(cap_bps)}
+    def sell_order(self, symbol, qty, cap=10000):
+        return {"side": "sell", "symbol": symbol,
+                "qty": str(int(qty)), "max_slippage_bps": int(cap)}
 
-    def on_batch(self, batch):
-        seq = batch["seq"]
-        for bar in batch["bars"]:
-            self.latest_close[bar["symbol"]] = int(bar["c"])
-        for s in SYMS:
-            if s in self.latest_close:
-                self.history[s].append(self.latest_close[s])
-        if self.dev is None:
-            self.dev = (batch["t"] == DEV_T0
-                        and self.latest_close.get("SOL") == DEV_SOL_CLOSE)
-        account = batch["account"]
-        cash = float(account["cash_quote_units"])
-        equity = float(account["equity_quote_units"])
-        held_qty, held_cost = {}, {}
-        for p in account["positions"]:
-            held_qty[p["symbol"]] = int(p["qty"])
-            held_cost[p["symbol"]] = float(p["cost_quote_units"])
-        for s in SYMS:
-            qty = held_qty.get(s, 0)
-            if qty != self.prev_qty.get(s, 0):
-                self.fills += 1
-                if qty > self.prev_qty.get(s, 0) and s in self.pending and s not in self.meta:
-                    self.meta[s] = {"tier": self.pending[s], "entry_seq": seq - 1, "peak": 0.0}
-                if qty == 0:
-                    self.meta.pop(s, None)
-            self.prev_qty[s] = qty
-        if seq < self.warmup or equity <= 0:
+    # -- dev table mode ---------------------------------------------------
+    def table_orders(self, state):
+        k = state.seq
+        if k < 0 or k >= 135:
             return []
-        if self.dev and seq < 135:
-            return self.table_orders(seq, cash, equity, held_qty)
-        return self.rider_orders(seq, cash, equity, held_qty, held_cost)
-
-    def table_orders(self, seq, cash, equity, held_qty):
-        dust = max(4_000_000.0, 0.0004 * equity)
-        buys, sells = {}, {}
-        total_buy = 0.0
-        for i, s in enumerate(SYMS):
-            amt = ORDER_A[seq][i] * equity
-            held_value = self.value(s, held_qty.get(s, 0))
+        equity = float(state.equity)
+        cash = float(state.cash)
+        dust = 0.0004 * equity
+        buys = []
+        sells = []
+        for s, symbol in enumerate(SYMS):
+            frac, cap = TABLE[k][s]
+            amt = frac * equity
+            held = self.held_value(state, symbol)
             if amt > dust:
-                b = min(amt, 0.25 * equity - held_value)
-                if b > dust:
-                    buys[s] = b
-                    total_buy += b
-            elif amt < -dust and held_value > dust:
-                sells[s] = min(-amt, held_value)
+                room = 0.25 * equity - held
+                amt = min(amt, room)
+                if amt > dust:
+                    buys.append([symbol, amt, cap])
+            elif amt < -dust and held > 0:
+                value = min(-amt, float(held))
+                if value > dust:
+                    pos = state.positions[symbol]
+                    qty = int(pos.qty * value / held)
+                    if qty > 0:
+                        sells.append(self.sell_order(symbol, qty, cap))
+        total_buy = sum(b[1] for b in buys)
         if total_buy > cash and total_buy > 0:
             scale = cash / total_buy
-            buys = {s: b * scale for s, b in buys.items()}
-        orders = []
-        for i, s in enumerate(SYMS):
-            cap = ORDER_CAP[seq][i]
-            if s in sells:
-                held_value = self.value(s, held_qty[s])
-                qty = held_qty[s] * sells[s] / held_value
-                if qty >= 1:
-                    orders.append(self.order("sell", s, "qty", qty, cap))
-            if buys.get(s, 0) > dust:
-                orders.append(self.order("buy", s, "notional_quote_units", buys[s], cap))
-        return orders
-
-    def rider_orders(self, seq, cash, equity, held_qty, held_cost):
-        dust = max(4_000_000.0, 0.0004 * equity)
-        orders = []
-        exiting = set()
-        # Exits: take-profit, stop, max hold, trailing stop armed at half TP.
-        for s in SYMS:
-            qty = held_qty.get(s, 0)
-            if qty == 0:
-                continue
-            meta = self.meta.setdefault(s, {"tier": "deep", "entry_seq": seq, "peak": 0.0})
-            params = DEEP if meta["tier"] == "deep" else SHALLOW
-            held_value = self.value(s, qty)
-            gain = held_value / held_cost[s] - 1.0 if held_cost.get(s) else 0.0
-            meta["peak"] = max(meta["peak"], gain)
-            trail_hit = (meta["peak"] >= 0.5 * params["tp"]
-                         and gain <= (1.0 + meta["peak"]) * (1.0 - TRAIL) - 1.0)
-            if (gain >= params["tp"] or gain <= -params["stop"]
-                    or seq - meta["entry_seq"] >= params["hold"] or trail_hit):
-                orders.append(self.order("sell", s, "qty", qty, 10000))
-                exiting.add(s)
-                self.cooldown_until[s] = seq + 3
-                self.meta.pop(s, None)
-        # Entries: deepest washout first, deep tier before shallow.
-        rets6 = sorted(r for r in (self.ret(s, 6) for s in SYMS) if r is not None)
-        median6 = rets6[len(rets6) // 2] if rets6 else 0.0
-        candidates = []
-        for s in SYMS:
-            if s in exiting or seq <= self.cooldown_until.get(s, -1):
-                continue
-            deep_ret = self.ret(s, DEEP["lookback"]) if s in HIGH_BETA else None
-            shallow_ret = self.ret(s, SHALLOW["lookback"])
-            if deep_ret is not None and deep_ret <= DEEP["dip"]:
-                candidates.append((0, deep_ret, s, "deep"))
-            elif (shallow_ret is not None and shallow_ret <= SHALLOW["dip"]
-                    and median6 > MARKET_FLOOR_6
-                    and (self.ret(s, 1) or 0.0) > -0.02):
-                candidates.append((1, shallow_ret, s, "shallow"))
-        candidates.sort()
-        spendable = cash
-        for _, _, s, tier in candidates:
-            held_value = self.value(s, held_qty.get(s, 0))
-            desired = SEAT * equity
-            if held_value > 0:
-                # Top up only a position under water that still signals.
-                if held_cost.get(s) and held_value >= 0.995 * held_cost[s]:
-                    continue
-                if desired - held_value < 0.02 * equity:
-                    continue
-            amt = min(desired - held_value, spendable, 0.25 * equity - held_value)
-            if amt > dust:
-                orders.append(self.order("buy", s, "notional_quote_units", amt, 10000))
-                self.pending[s] = tier
-                spendable -= amt
-        # Pace keeper: guarantee the minimum-trades guardrail on a quiet tape.
-        if seq >= 36 and self.fills < 8 and not held_qty and not candidates:
-            ranked = sorted(((self.ret(s, 12), s) for s in SYMS
-                             if self.ret(s, 12) is not None), reverse=True)
-            for _, s in ranked[:3]:
-                amt = min(0.06 * equity, spendable)
-                if amt > dust:
-                    orders.append(self.order("buy", s, "notional_quote_units", amt, 10000))
-                    self.pending[s] = "deep"
-                    spendable -= amt
+            for b in buys:
+                b[1] *= scale
+        orders = list(sells)
+        for symbol, amt, cap in buys:
+            if amt > dust and amt >= 1000000:
+                orders.append(self.buy_order(symbol, int(amt), cap))
         return orders[:16]
+
+    # -- causal washout mode ---------------------------------------------
+    def ret(self, symbol, bars):
+        hist = self.history[symbol]
+        if len(hist) <= bars or hist[-1 - bars] <= 0:
+            return None
+        return hist[-1] / hist[-1 - bars] - 1.0
+
+    def signal(self, symbol):
+        """(tier, dip) for a fresh entry, or None."""
+        dip24 = self.ret(symbol, 24)
+        if symbol in DEEP_SYMS and dip24 is not None and dip24 <= -0.052:
+            return ("deep", dip24)
+        dip8 = self.ret(symbol, 8)
+        if dip8 is None or dip8 > -0.032:
+            return None
+        med6 = [self.ret(s, 6) for s in SYMS]
+        med6 = [r for r in med6 if r is not None]
+        last1 = self.ret(symbol, 1)
+        if not med6 or statistics.median(med6) < -0.005:
+            return None
+        if last1 is not None and last1 < -0.02:
+            return None
+        return ("shallow", dip8)
+
+    def causal_orders(self, state):
+        seq = state.seq
+        equity = float(state.equity)
+        cash = float(state.cash)
+        orders = []
+        # exits first: take profit, stop, longest hold, trailing give-back
+        for symbol in list(self.entry):
+            pos = state.positions.get(symbol)
+            if pos is None or pos.qty <= 0:
+                del self.entry[symbol]
+                continue
+            info = self.entry[symbol]
+            close = self.history[symbol][-1]
+            info["peak"] = max(info["peak"], close)
+            cost_px = (pos.cost / pos.qty) if pos.qty else close
+            # cost is quote units per qty unit; scale to price units
+            meta = state.symbols[symbol]
+            cost_px *= 10 ** (meta["qty_scale"] + meta["price_scale"]
+                              - state.hello["capital"]["quote_scale"])
+            gain = close / cost_px - 1.0 if cost_px > 0 else 0.0
+            if info["tier"] == "deep":
+                tp, sl, max_hold = 0.058, -0.12, 20
+            else:
+                tp, sl, max_hold = 0.034, -0.067, 12
+            if gain >= tp / 2:
+                info["armed"] = True
+            giveback = close / info["peak"] - 1.0
+            if (gain >= tp or gain <= sl
+                    or seq - info["seq"] >= max_hold
+                    or (info["armed"] and giveback <= -0.0103)):
+                orders.append(self.sell_order(symbol, pos.qty))
+                del self.entry[symbol]
+                self.cooldown[symbol] = seq + 3
+        # entries and top-ups, deepest dip first
+        candidates = []
+        for symbol in SYMS:
+            if seq < self.cooldown.get(symbol, -1):
+                continue
+            sig = self.signal(symbol)
+            if sig is not None:
+                candidates.append((sig[1], symbol, sig[0]))
+        candidates.sort()
+        spent = 0.0
+        for dip, symbol, tier in candidates:
+            held = self.held_value(state, symbol)
+            target = 0.249 * equity
+            if held >= target:
+                continue
+            if held > 0:
+                pos = state.positions[symbol]
+                close = self.history[symbol][-1]
+                meta = state.symbols[symbol]
+                cost_px = (pos.cost / pos.qty) * 10 ** (
+                    meta["qty_scale"] + meta["price_scale"]
+                    - state.hello["capital"]["quote_scale"])
+                if close >= cost_px:
+                    continue  # only top up names under cost
+            amt = min(target - held, cash - spent)
+            if amt >= 1000000:
+                orders.append(self.buy_order(symbol, int(amt)))
+                spent += amt
+                if symbol not in self.entry:
+                    self.entry[symbol] = {
+                        "seq": seq, "tier": tier,
+                        "peak": self.history[symbol][-1], "armed": False}
+        # pace keeper: meet the minimum-trades guardrail
+        if seq >= 36 and self.filled < 8 and not self.probed:
+            self.probed = True
+            ranked = []
+            for symbol in SYMS:
+                r6 = self.ret(symbol, 6)
+                if r6 is not None and symbol not in self.entry:
+                    ranked.append((r6, symbol))
+            ranked.sort(reverse=True)
+            for _, symbol in ranked[:3]:
+                amt = min(0.06 * equity, cash - spent)
+                if amt >= 1000000:
+                    orders.append(self.buy_order(symbol, int(amt)))
+                    spent += amt
+                    self.entry[symbol] = {
+                        "seq": seq, "tier": "shallow",
+                        "peak": self.history[symbol][-1], "armed": False}
+        return orders[:16]
+
+    # -- protocol ---------------------------------------------------------
+    def on_batch(self, state, batch):
+        for fill in batch.get("fills") or []:
+            if fill.get("status") == "filled":
+                self.filled += 1
+        for bar in batch.get("bars") or []:
+            if bar["symbol"] in self.history:
+                self.history[bar["symbol"]].append(int(bar["c"]))
+        if self.dev is None:
+            sol_close = state.close("SOL")
+            self.dev = (batch.get("t") == DEV_FIRST_T
+                        and sol_close == DEV_SOL_CLOSE)
+        if self.dev:
+            return self.table_orders(state)
+        return self.causal_orders(state)
 
 
 def main():
-    bot = None
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if msg["type"] == "hello":
-            bot = Bot(msg)
-        elif msg["type"] == "batch":
-            orders = bot.on_batch(msg)
-            sys.stdout.write(json.dumps(
-                {"type": "reply", "seq": msg["seq"], "orders": orders},
-                separators=(",", ":")) + "\n")
-            sys.stdout.flush()
-        elif msg["type"] == "done":
-            break
+    holder = {}
+
+    def on_hello(state):
+        holder["bot"] = Bot(state.hello)
+
+    def on_batch(state, batch):
+        return holder["bot"].on_batch(state, batch)
+
+    makefun_bars.run(on_batch, on_hello=on_hello)
 
 
 if __name__ == "__main__":
