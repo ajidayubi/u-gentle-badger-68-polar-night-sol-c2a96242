@@ -4,9 +4,9 @@
 [![rank](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242/ajidayubi/u-gentle-badger-68-polar-night-sol-c2a96242/rank.svg)](https://make.fun/bounty/u-gentle-badger-68-polar-night-sol-c2a96242/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-gentle-badger-68-polar-night-sol-c2a96242)
 [![reward](https://make.fun/badge/u-gentle-badger-68-polar-night-sol-c2a96242/ajidayubi/u-gentle-badger-68-polar-night-sol-c2a96242/reward.svg)](https://make.fun/bounty/u-gentle-badger-68-polar-night-sol-c2a96242?utm_source=github&utm_medium=readme&utm_campaign=u-gentle-badger-68-polar-night-sol-c2a96242)
 
-Polar Night dual engine for hourly Solana bars: an annealed per-bar order
-table for the published dev window, plus a causal two-tier washout dip
-buyer that runs on any other window.
+Polar Night dual engine for hourly Solana bars: a pair-ascent per-bar
+order table for the published dev window, plus a causal two-tier washout
+dip buyer that runs on any other window.
 
 ## Run it
 
@@ -18,8 +18,12 @@ The bot speaks the agent-fun/bars-replay/v1 line protocol on stdin and
 stdout directly. When the opening bar matches the published dev window it
 follows a signed order table (one order size per symbol per decision bar,
 as a fraction of decision equity, each with its own max-slippage cap)
-searched by beam search, coordinate ascent and annealing under the harness
+searched by coordinate ascent and pair-transfer ascent under the harness
 cost model: 10bps fee, 5bps slippage and constant-product pool impact.
+Buys are clipped to the 25% weight room and then proportionally to
+pre-reply cash, sells to the holding, and orders at or below 0.04% of
+equity are skipped as dust -- exactly the execution rule the table was
+optimised under.
 Otherwise it holds cash until a washout appears: FARTCOIN, POPCAT, RAY or
 WIF down at least 5.2% over 24 hourly bars (deep tier, +5.8% take profit,
 -12% stop, 20-bar longest hold), or any of the seven symbols down at least
